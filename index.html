@@ -78,6 +78,7 @@ button.more{width:auto;margin:0;padding:2px 0;background:none;border:0;color:var
   <button id="shareBtn" class="alt">Copy shareable link</button>
   <button id="setBtn" class="alt">Settings</button>
  </div>
+ <button id="ownBtn" hidden>Go to my own picker</button>
  <div class="toast" id="toast" role="status"></div>
 </div>
 
@@ -112,6 +113,7 @@ $("setBtn").onclick = () => {
 };
 $("pickBtn").onclick = pick;
 $("shareBtn").onclick = share;
+$("ownBtn").onclick = () => { location.href = location.pathname; };
 
 function say(text, isErr) {
   $("list").innerHTML = `<p class="msg ${isErr ? "err" : ""}">${esc(text)}</p>`;
@@ -128,7 +130,10 @@ async function start() {
     watchlist = raw.filter(i => (i.mediatype || i.type || "movie") === "movie")
       .map(i => ({ tmdb: i.ids?.tmdb ?? i.tmdb_id ?? i.id, title: i.title, year: i.year || i.release_year }))
       .filter(i => i.tmdb);
-    if (!watchlist.length) return say("No movies found on your watchlist.");
+    if (!watchlist.length) {
+      $("controls").hidden = true; $("settings").hidden = false;
+      return say("No movies found on your watchlist. Add some on MDBList, or try a different key.", true);
+    }
     $("controls").hidden = false;
     pick();
   } catch (e) {
@@ -143,7 +148,10 @@ async function details(id) {
   const long = key.length > 40; // read-access tokens are long; v3 keys are 32 chars
   const url = `https://api.themoviedb.org/3/movie/${id}?append_to_response=watch/providers,videos` + (long ? "" : `&api_key=${key}`);
   const p = fetch(url, long ? { headers: { Authorization: `Bearer ${key}` } } : {})
-    .then(r => { if (!r.ok) throw new Error("TMDB lookup failed. Check your TMDB key."); return r.json(); })
+    .then(r => {
+      if (!r.ok) throw Object.assign(new Error("TMDB lookup failed. Check your TMDB key."), { status: r.status });
+      return r.json();
+    })
     .then(d => {
       // Collect providers from every country; most-widely-available first
       const count = {};
@@ -170,19 +178,38 @@ function shuffle(a) {
   return a;
 }
 
+function getRecent() {
+  try { const r = JSON.parse(store.get("recent")); return Array.isArray(r) ? r : []; } catch { return []; }
+}
+// Remember up to half the watchlist (60 at most), so there are always fresh films to draw from
+function saveRecent(recent, shown) {
+  const max = Math.min(60, Math.max(3, Math.floor(watchlist.length / 2)));
+  store.set("recent", JSON.stringify([...recent.filter(id => !shown.includes(id)), ...shown].slice(-max)));
+}
+
 async function pick() {
   closePlayers();
   const btn = $("pickBtn"); btn.disabled = true;
   say("Threading the projector…");
   try {
-    const queue = shuffle(watchlist), found = [];
-    let checked = 0;
-    while (found.length < 3 && queue.length) {
+    // Films not shown recently come first; recent ones (oldest first) are only a fallback
+    const recent = getRecent();
+    const queue = [...shuffle(watchlist.filter(m => !recent.includes(m.tmdb))),
+      ...recent.map(id => watchlist.find(m => m.tmdb === id)).filter(Boolean)];
+    const found = [], shown = [];
+    let failures = 0;
+    while (found.length < 3 && queue.length && failures < 6) {
       const batch = queue.splice(0, 3 - found.length);
-      checked += batch.length;
-      const res = await Promise.all(batch.map(m => details(m.tmdb)));
-      found.push(...res.filter(d => d.streams.length));
+      const res = await Promise.allSettled(batch.map(m => details(m.tmdb)));
+      res.forEach((x, i) => {
+        if (x.status === "fulfilled") {
+          if (x.value.streams.length) { found.push(x.value); shown.push(batch[i].tmdb); }
+        } else if (x.reason.status === 401 || x.reason.status === 403) throw x.reason; // bad key: no film will work
+        else if (x.reason.status !== 404) failures++; // skip this film, but give up if TMDB seems to be down
+      });
     }
+    if (!found.length && failures) throw new Error("Couldn't reach TMDB. Check your connection and try again.");
+    saveRecent(recent, shown);
     selection = found;
     if (!found.length) return say("None of your watchlist is streaming anywhere right now.");
     render(found);
@@ -264,6 +291,7 @@ async function share() {
 function showShared(data) {
   $("title").textContent = "Special Selection";
   $("sub").textContent = "Tonight's chosen features";
+  $("ownBtn").hidden = false;
   try {
     const films = JSON.parse(decodeURIComponent(escape(atob(decodeURIComponent(data)))));
     if (!Array.isArray(films)) throw 0;
